@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdarg>
 #include <cmath>
 #include <vector>
 
@@ -13,6 +14,18 @@ NEEDGAME(com.rockstargames.gtasa)
 
 static const char* REC_PATH =
     "/sdcard/Android/data/com.rockstargames.gtasa/files/vehrec.bin";
+
+// Catatan ditulis ke file supaya bisa dibaca tanpa logcat
+static void Log(const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    logger->Info("%s", buf);
+    FILE* f = fopen("/sdcard/Android/data/com.rockstargames.gtasa/files/vehrec_log.txt", "a");
+    if (f) { fprintf(f, "%s\n", buf); fclose(f); }
+}
 
 // Frame = waktu + right, forward, up, pos
 struct Frame { uint32_t t; float m[4][3]; };
@@ -124,7 +137,7 @@ static void Calibrate(void* veh) {
         if (sqrtf(err) < len * 0.2f) hits[i]++;
         if (samples >= 40 && hits[i] > samples * 8 / 10) {
             velOff = off;
-            logger->Info("Offset velocity ketemu: 0x%X", off);
+            Log("Offset velocity ketemu: 0x%X", off);
             return;
         }
     }
@@ -132,7 +145,7 @@ static void Calibrate(void* veh) {
 
 static void Save() {
     FILE* f = fopen(REC_PATH, "wb");
-    if (!f) { logger->Error("Gagal menulis %s", REC_PATH); return; }
+    if (!f) { Log("Gagal menulis %s", REC_PATH); return; }
     uint32_t n = frames.size();
     fwrite("VR02", 4, 1, f);
     fwrite(&model, 4, 1, f);
@@ -140,7 +153,7 @@ static void Save() {
     fwrite(&n, 4, 1, f);
     fwrite(frames.data(), sizeof(Frame), n, f);
     fclose(f);
-    logger->Info("Tersimpan %u frame", n);
+    Log("Tersimpan %u frame", n);
 }
 
 static void Load() {
@@ -161,7 +174,7 @@ static void Stop() {
     if (state == RECORDING) Save();
     if (state == PLAYING) RemoveGhost();
     state = IDLE;
-    logger->Info("Stop");
+    Log("Stop");
 }
 
 static void Play(void* veh, float* m, uint32_t now) {
@@ -208,6 +221,7 @@ static void Update() {
     if (state == RECORDING && (!m || veh != recVeh)) Stop();
 
     if (wantRec || wantPlay) {
+        Log("Tombol ditekan");
         if (state != IDLE) { Stop(); return; }
         startTime = now;
         cursor = 0;
@@ -215,7 +229,7 @@ static void Update() {
             if (!m) return;
             model = *(int16_t*)((uint8_t*)veh + 0x2E);  // m_nModelIndex
             if (model < 400 || model > 611) {
-                logger->Error("ID model tidak wajar: %d", model);
+                Log("ID model tidak wajar: %d", model);
                 return;
             }
             recVeh = veh;
@@ -223,17 +237,17 @@ static void Update() {
             samples = 0;
             for (int& h : hits) h = 0;
             state = RECORDING;
-            logger->Info("Rekam model %d", model);
+            Log("Rekam model %d", model);
         } else {
             if (frames.empty()) Load();
-            if (frames.size() < 2 || velOff < 0 || !SpawnGhost()) {
-                logger->Error("Tidak bisa memutar rekaman");
+            if (!CreateCar || frames.size() < 2 || velOff < 0 || !SpawnGhost()) {
+                Log("Tidak bisa memutar rekaman");
                 return;
             }
             lastSpeed = 0;
             nextSmoke = nextFire = now;
             state = PLAYING;
-            logger->Info("Putar");
+            Log("Putar");
         }
     }
 
@@ -270,6 +284,7 @@ static void DrawButton(int i, bool active, const char* label, Color on) {
     Rect r = Button(i);
     Color bg = active ? on : Color{0, 0, 0, 160};
     DrawRect(r, bg);
+    if (!AsciiToGxt || !PrintString || !SetScale || !SetColor || !SetFontStyle || !SetOrientation) return;
 
     uint16_t text[32];
     AsciiToGxt(label, text);
@@ -284,6 +299,11 @@ static void DrawButton(int i, bool active, const char* label, Color on) {
 DECL_HOOKv(HudDraw)
 {
     HudDraw();
+    static bool once = false;
+    if (!once) {
+        once = true;
+        Log("HUD jalan, layar %d x %d", *(int*)(rsGlobal + 8), *(int*)(rsGlobal + 12));
+    }
     bool rec = state == RECORDING, play = state == PLAYING;
     DrawButton(0, rec, rec ? "STOP" : "REKAM", {200, 30, 30, 220});
     DrawButton(1, play, play ? "STOP" : "PUTAR", {30, 150, 60, 220});
@@ -318,10 +338,11 @@ DECL_HOOKv(TouchEvent, int type, int finger, int x, int y)
 
 ON_MOD_LOAD()
 {
+    Log("=== VehRecord dimuat ===");
     logger->SetTag("VehRecord");
     uintptr_t base = aml->GetLib("libGTASA.so");
     void* lib = aml->GetLibHandle("libGTASA.so");
-    if (!base || !lib) return;
+    if (!base || !lib) { Log("libGTASA.so tidak ketemu"); return; }
 
     uintptr_t find  = aml->GetSym(lib, "_Z17FindPlayerVehicleib");
     uintptr_t urw   = aml->GetSym(lib, "_ZN7CEntity8UpdateRWEv");
@@ -332,7 +353,7 @@ ON_MOD_LOAD()
     uintptr_t touch = aml->GetSym(lib, "_Z14AND_TouchEventiiii");
 
     if (!find || !urw || !urwf || !time || !rs || !proc || !touch) {
-        logger->Error("Simbol tidak lengkap: %d %d %d %d %d %d %d",
+        Log("Simbol tidak lengkap: %d %d %d %d %d %d %d",
                       !!find, !!urw, !!urwf, !!time, !!rs, !!proc, !!touch);
         return;
     }
@@ -350,7 +371,10 @@ ON_MOD_LOAD()
     uintptr_t ui[8];
     for (int i = 0; i < 8; i++) {
         ui[i] = aml->GetSym(lib, names[i]);
-        if (!ui[i]) { logger->Error("Simbol tidak ada: %s", names[i]); return; }
+        if (!ui[i]) {
+            Log("Simbol tidak ada: %s", names[i]);
+            if (i == 0 || i == 7) return;  // tanpa ini tombol tidak bisa digambar
+        }
     }
     DrawRect       = (void (*)(const Rect&, const Color&))ui[0];
     AsciiToGxt     = (void (*)(const char*, uint16_t*))ui[1];
@@ -373,10 +397,10 @@ ON_MOD_LOAD()
     SYM(PlayAndKill,  "_ZN10FxSystem_c11PlayAndKillEv");
     fxMan = (void*)aml->GetSym(lib, "g_fxMan");
     if (!CreateCar || !RequestModel || !LoadModels || !WorldRemove || !RemoveRefs) {
-        logger->Error("Simbol untuk spawn mobil tidak lengkap");
-        return;
+        Log("Simbol spawn tidak lengkap, PUTAR dimatikan");
+        CreateCar = nullptr;
     }
-    logger->Info("supir=%d hapusPed=%d efek=%d", !!SetUpDriver, !!RemovePed,
+    Log("supir=%d hapusPed=%d efek=%d", !!SetUpDriver, !!RemovePed,
                  CreateFx && PlayAndKill && fxMan);
     // Tanpa RemovePed, jangan buat supir supaya tidak ada ped tertinggal
     if (!RemovePed) SetUpDriver = nullptr;
@@ -390,5 +414,5 @@ ON_MOD_LOAD()
     aml->Hook((void*)proc, (void*)HookOf_GameProcess, (void**)&GameProcess);
     aml->Hook((void*)touch, (void*)HookOf_TouchEvent, (void**)&TouchEvent);
     aml->Hook((void*)ui[7], (void*)HookOf_HudDraw, (void**)&HudDraw);
-    logger->Info("VehRecord siap");
+    Log("VehRecord siap");
 }
